@@ -1,0 +1,399 @@
+mkdir -p /homeassistant/custom_components/jbl_ma && rm -f /homeassistant/custom_components/jbl_ma/media_player.py && cat << 'EOF' > /homeassistant/custom_components/jbl_ma/manifest.json
+{
+  "domain": "jbl_ma",
+  "name": "JBL MA Series Receiver",
+  "codeowners": [],
+  "dependencies": [],
+  "documentation": "https://github.com/usuario/jbl_ma",
+  "iot_class": "local_push",
+  "requirements": [],
+  "config_flow": true,
+  "version": "2.2.0"
+}
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/const.py
+"""Constantes para a integração JBL MA Series."""
+DOMAIN = "jbl_ma"
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/config_flow.py
+"""Fluxo de configuração via GUI para JBL MA Series."""
+import voluptuous as vol
+from homeassistant import config_entries
+from homeassistant.const import CONF_HOST, CONF_NAME
+import homeassistant.helpers.config_validation as cv
+
+from .const import DOMAIN
+
+class JBLMAConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Gerencia o fluxo de configuração via interface gráfica."""
+
+    VERSION = 1
+
+    async def async_step_user(self, user_input=None):
+        """Passo de configuração manual inicial pelo usuário."""
+        errors = {}
+
+        if user_input is not None:
+            host = user_input[CONF_HOST]
+            name = user_input[CONF_NAME]
+
+            await self.async_set_unique_id(host)
+            self._abort_if_unique_id_configured()
+
+            return self.async_create_entry(
+                title=name,
+                data={
+                    CONF_HOST: host,
+                    CONF_NAME: name,
+                },
+            )
+
+        data_schema = vol.Schema({
+            vol.Required(CONF_NAME, default="JBL MA510"): cv.string,
+            vol.Required(CONF_HOST): cv.string,
+        })
+
+        return self.async_show_form(
+            step_id="user", data_schema=data_schema, errors=errors
+        )
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/__init__.py
+"""Integração JBL MA Series para Home Assistant por GUI."""
+import logging
+import asyncio
+from homeassistant.const import CONF_HOST, Platform
+
+_LOGGER = logging.getLogger(__name__)
+DOMAIN = "jbl_ma"
+
+PLATFORMS = [Platform.SWITCH, Platform.SELECT, Platform.NUMBER]
+
+async def async_setup(hass, config):
+    """Configuração legada via YAML (desativada)."""
+    return True
+
+async def async_setup_entry(hass, entry):
+    """Configura e injeta o dispositivo instanciado pela GUI."""
+    host = entry.data[CONF_HOST]
+    
+    receiver = JBLMAReceiver(host)
+    hass.data.setdefault(DOMAIN, {})
+    hass.data[DOMAIN][entry.entry_id] = receiver
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+async def async_unload_entry(hass, entry):
+    """Descarrega o ecossistema do dispositivo."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.data[DOMAIN].pop(entry.entry_id)
+    return unload_ok
+
+
+class JBLMAReceiver:
+    """Classe de comunicação baseada em envio direto sem leitura de resposta."""
+
+    def __init__(self, host: str, port: int = 50000):
+        self.host = host
+        self.port = port
+        self.start_cmd = b'\x23'       # Prefixo (#)
+        self.end_cmd = b'\x0D'         # Sufixo (CR)
+        self.lock = asyncio.Lock()
+
+    def _construir_pacote(self, cmd_id: int, data_bytes: bytes = b'') -> bytes:
+        """Monta o pacote de dados no formato do protocolo JBL."""
+        return self.start_cmd + bytes([cmd_id]) + bytes([len(data_bytes)]) + data_bytes + self.end_cmd
+
+    async def _enviar_comando_fire_and_forget(self, cmd_id: int, data_bytes: bytes = b''):
+        """Abre a conexão TCP curta, transmite o payload e fecha imediatamente."""
+        pacote = self._construir_pacote(cmd_id, data_bytes)
+        async with self.lock:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.host, self.port), timeout=1.0
+                )
+                
+                # Inicialização obrigatória exigida pelo protocolo da JBL (ID 0x50)
+                init_packet = self._construir_pacote(0x50, b'\xF0')
+                writer.write(init_packet)
+                await writer.drain()
+                
+                await asyncio.sleep(0.05)
+                
+                # Envio do comando de ação real desejado
+                writer.write(pacote)
+                await writer.drain()
+                
+                # Desconecta sem ler retornos de rede
+                writer.close()
+                await writer.wait_closed()
+            except Exception as e:
+                _LOGGER.debug("Erro silencioso de envio de comando: %s", e)
+
+    async def ligar(self):
+        """Envia o comando de Boot casado com o código IR de ativação de zona."""
+        await self._enviar_comando_fire_and_forget(0x00, b'\x01')
+        await asyncio.sleep(0.05)
+        # Código de simulação remota (0x04) para acordar a Main Zone (0x01 0x0E 0xD9)
+        await self._enviar_comando_fire_and_forget(0x04, b'\x01\x0E\xD9')
+
+    async def desligar(self):
+        """Envia o sinal de standby definitivo."""
+        await self._enviar_comando_fire_and_forget(0x00, b'\x00')
+
+    async def selecionar_entrada(self, source_id: int):
+        """Chaveia a entrada de áudio/vídeo."""
+        await self._enviar_comando_fire_and_forget(0x05, bytes([source_id]))
+
+    async def set_surround_mode(self, mode_id: int):
+        """Chaveia o modo de decodificação de áudio."""
+        await self._enviar_comando_fire_and_forget(0x08, bytes([mode_id]))
+
+    async def set_treble(self, db: int):
+        """Ajusta o ganho de agudos."""
+        val = db if db >= 0 else (256 + db)
+        await self._enviar_comando_fire_and_forget(0x0B, bytes([val]))
+
+    async def set_bass(self, db: int):
+        """Ajusta o ganho de graves."""
+        val = db if db >= 0 else (256 + db)
+        await self._enviar_comando_fire_and_forget(0x0C, bytes([val]))
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/switch.py
+"""Plataforma Switch para controle de energia do JBL MA."""
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.const import CONF_NAME, CONF_HOST
+from .const import DOMAIN
+
+async def async_setup_entry(hass, config_entry, async_add_entities):
+    """Instancia a entidade Switch."""
+    receiver = hass.data[DOMAIN][config_entry.entry_id]
+    name = config_entry.data[CONF_NAME]
+    host = config_entry.data[CONF_HOST]
+    async_add_entities([JBLPowerSwitch(receiver, name, host, config_entry)], False)
+
+
+class JBLPowerSwitch(SwitchEntity):
+    """Representação em interruptor otimista do Receiver."""
+
+    def __init__(self, receiver, name: str, host: str, config_entry):
+        self._receiver = receiver
+        self._name = f"{name} Power"
+        self._host = host
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{config_entry.entry_id}_power_switch"
+        self._attr_should_poll = False
+        self._is_on = False
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._config_entry.entry_id)},
+            name=self._config_entry.data[CONF_NAME],
+            manufacturer="JBL",
+            model="MA510",
+            configuration_url=f"http://{self._host}",
+        )
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def is_on(self):
+        return self._is_on
+
+    async def async_turn_on(self, **kwargs):
+        """Liga o aparelho virtualmente na UI e envia o comando físico."""
+        self._is_on = True
+        self.async_write_ha_state()
+        await self._receiver.ligar()
+
+    async def async_turn_off(self, **kwargs):
+        """Desliga o aparelho virtualmente na UI e envia o comando físico."""
+        self._is_on = False
+        self.async_write_ha_state()
+        await self._receiver.desligar()
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/select.py
+"""Plataforma Select para controle de fontes e surround do JBL MA."""
+import asyncio
+from homeassistant.components.select import SelectEntity
+from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.const import CONF_NAME, CONF_HOST
+from .const import DOMAIN
+
+MAP_SOURCES = {
+    "TV (ARC)": 0x01,
+    "HDMI 1": 0x02,
+    "HDMI 2": 0x03,
+    "HDMI 3": 0x04,
+    "HDMI 4": 0x05,
+    "Coaxial": 0x08,
+    "Optical": 0x09,
+    "Analog 1": 0x0a,
+    "Analog 2": 0x0b,
+    "Bluetooth": 0x0d,
+    "Network": 0x0e,
+}
+
+MAP_SURROUND = {
+    "Stereo 2.0": 0x03,
+    "Stereo 2.1": 0x04,
+    "All Stereo": 0x05,
+    "Native": 0x06,
+    "Dolby ProLogic II": 0x07,
+}
+
+async def async_setup_entry(hass, config_entry, async_add_entities):
+    """Instancia os menus de seleção."""
+    receiver = hass.data[DOMAIN][config_entry.entry_id]
+    name = config_entry.data[CONF_NAME]
+    host = config_entry.data[CONF_HOST]
+    
+    async_add_entities([
+        JBLSelectEntity(receiver, f"{name} Source", "source", list(MAP_SOURCES.keys()), host, config_entry),
+        JBLSelectEntity(receiver, f"{name} Sound Mode", "sound_mode", list(MAP_SURROUND.keys()), host, config_entry)
+    ], False)
+
+
+class JBLSelectEntity(SelectEntity):
+    """Menu de seleção otimista fixo."""
+
+    def __init__(self, receiver, name: str, mode: str, options: list, host: str, config_entry):
+        self._receiver = receiver
+        self._name = name
+        self._mode = mode
+        self._options = options
+        self._host = host
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{config_entry.entry_id}_{mode}_select"
+        self._attr_should_poll = False
+        self._current_option = options[0]
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._config_entry.entry_id)},
+            name=self._config_entry.data[CONF_NAME],
+            manufacturer="JBL",
+            model="MA510",
+            configuration_url=f"http://{{self._host}}",
+        )
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def options(self) -> list:
+        return self._options
+
+    @property
+    def current_option(self) -> str:
+        return self._current_option
+
+    async def async_select_option(self, option: str):
+        """Altera o estado na UI imediatamente e despacha o comando de rede."""
+        if option not in self._options:
+            return
+            
+        self._current_option = option
+        self.async_write_ha_state()
+
+        if self._mode == "source":
+            source_id = MAP_SOURCES[option]
+            await self._receiver.selecionar_entrada(source_id)
+            if source_id == 0x01: # TV (ARC) macro de reforço IR
+                await asyncio.sleep(0.05)
+                await self._receiver._enviar_comando_fire_and_forget(0x04, b'\x01\x0E\x71')
+        elif self._mode == "sound_mode":
+            await self._receiver.set_surround_mode(MAP_SURROUND[option])
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/number.py
+"""Sliders de Equalização sem pooling."""
+from homeassistant.components.number import NumberEntity
+from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.const import CONF_NAME, CONF_HOST
+from .const import DOMAIN
+
+async def async_setup_entry(hass, config_entry, async_add_entities):
+    """Gera os controles deslizantes integrados."""
+    receiver = hass.data[DOMAIN][config_entry.entry_id]
+    name = config_entry.data[CONF_NAME]
+    host = config_entry.data[CONF_HOST]
+    async_add_entities([
+        JBLAudioControl(receiver, f"{name} Treble", "treble", host, config_entry),
+        JBLAudioControl(receiver, f"{name} Bass", "bass", host, config_entry)
+    ], False)
+
+
+class JBLAudioControl(NumberEntity):
+    """Controle deslizante estático."""
+
+    def __init__(self, receiver, name: str, mode: str, host: str, config_entry):
+        self._receiver = receiver
+        self._name = name
+        self._mode = mode
+        self._host = host
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{config_entry.entry_id}_{mode}_control"
+        self._attr_should_poll = False
+        self._value = 0.0
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._config_entry.entry_id)},
+            name=self._config_entry.data[CONF_NAME],
+            manufacturer="JBL",
+            model="MA510",
+            configuration_url=f"http://{{self._host}}",
+        )
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def native_min_value(self):
+        return -12.0
+
+    @property
+    def native_max_value(self):
+        return 12.0
+
+    @property
+    def native_step(self):
+        return 1.0
+
+    @property
+    def native_value(self):
+        return self._value
+
+    async def async_set_native_value(self, value: float):
+        self._value = value
+        self.async_write_ha_state()
+        
+        target_db = int(value)
+        if self._mode == "treble":
+            await self._receiver.set_treble(target_db)
+        elif self._mode == "bass":
+            await self._receiver.set_bass(target_db)
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/hacs.json
+{
+  "name": "JBL MA Series Receiver (Pure Toggle)",
+  "iot_class": "local_push",
+  "type": "integration",
+  "homeassistant": "2024.1.0"
+}
+EOF
+cat << 'EOF' > /homeassistant/custom_components/jbl_ma/README.md
+# JBL MA Series Receiver (Pure Toggle Integration)
+
+Integração customizada para receivers da linha JBL MA Series focada em comandos remotos fixos, otimistas e sem dependência de polling de rede (Fire-and-Forget).
+EOF
+echo "Estrutura criada com sucesso! Agora reinicie o Home Assistant."
